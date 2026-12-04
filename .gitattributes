@@ -6,3 +6,7 @@ bin/commitia text eol=lf
 .commitiarc.example text eol=lf
 # O atalho do cmd precisa de CRLF
 installer/commitia.cmd text eol=crlf
+# Scripts PowerShell: ASCII puro (o Windows PowerShell 5.1 le arquivo sem BOM como ANSI) e CRLF
+*.ps1 text eol=crlf
+# Hashes no formato do sha256sum
+SHA256SUMS text eol=lf

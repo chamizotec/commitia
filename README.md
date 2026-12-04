@@ -39,14 +39,32 @@ cd commitia
 
 ### Windows (PowerShell / CMD)
 
-Funciona direto no Windows, sem WSL. É preciso ter o [Git para Windows](https://git-scm.com/download/win) (que traz o Git Bash). O instalador `commitia-setup.exe` (gerado em `installer/commitia.iss`, veja `docs/INSTALL.md`) coloca o comando `commitia` no PATH do usuário e não exige administrador:
+Funciona direto no Windows, sem WSL. É preciso ter o [Git para Windows](https://git-scm.com/download/win) (que traz o Git Bash). O comando `commitia` é um atalho (`commitia.cmd`) que chama o mesmo script bash (`bin/commitia`) pelo Git Bash: há um único código para manter e testar. Não precisa de administrador.
+
+Como algumas empresas bloqueiam `.exe` sem assinatura, há várias formas de instalar; **só o instalador `.exe` executa um binário**:
+
+| Forma                                | Executa `.exe`? | Quando usar                                                                                     |
+| ------------------------------------ | --------------- | ----------------------------------------------------------------------------------------------- |
+| **Instalador `.exe`** (`commitia-setup.exe`, nos Releases) | Sim (sem assinatura hoje) | Máquina pessoal / sem restrição; instalação em um clique.                      |
+| **Script PowerShell** (`install.ps1`) | Não            | **Ambiente corporativo restrito**: texto legível/auditável, confere SHA256, per-user, sem admin. |
+| **ZIP portátil** (`commitia-<versão>-portable.zip`) | Não | Só repositório interno aprovado, sem internet ou sem scripts PowerShell: extraia e use o `commitia.cmd`. |
+| **Scoop** (`scoop/commitia.json`)    | Não             | Você já usa o Scoop.                                                                            |
+| **winget** (`packaging/winget/`, a publicar) | Sim (o instalador, via winget) | winget liberado na empresa.                                                  |
+| **Clone do Git**                     | Não             | Desenvolvedores: `git clone` e `installer` no PATH; atualiza com `git pull`.                    |
+| **Git Bash / WSL** (`install.sh`)    | Não             | Uso apenas dentro do Git Bash ou do WSL.                                                        |
 
 ```powershell
+# Sem .exe: PowerShell puro (-ExecutionPolicy Bypass vale só para este processo)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+# ou direto da internet
+irm https://raw.githubusercontent.com/chamizotec/commitia/main/install.ps1 | iex
+
+# Depois, em um novo terminal
 commitia --version
 commitia --config provider copilot
 ```
 
-O comando é um atalho (`commitia.cmd`) que chama o mesmo script bash (`bin/commitia`) pelo Git Bash: há um único código para manter e testar. ++**Instalação nos Releases.**++
+O `install.ps1` aceita `-Version`, `-Source` (pasta, ZIP ou URL de mirror interno), `-InstallDir`, `-NoPath`, `-InstallGit`, `-DryRun` e `-Uninstall`. Detalhes, política de execução, mirror interno, Scoop, winget, clone e compatibilidade com o `--update`: [docs/INSTALL.md](docs/INSTALL.md#windows-powershell--cmd-sem-wsl). Sobre assinar o `.exe`: [docs/SIGNING.md](docs/SIGNING.md).
 
 ### Homebrew (em breve)
 
@@ -455,8 +473,9 @@ cd commitia
 # Teste localmente
 ./bin/commitia --help
 
-# Execute os testes
+# Execute os testes (paralelo por padrão; use -j N / TEST_JOBS, -j 1 sequencial, --list ou <filtro>)
 ./tests/run_tests.sh
+./tests/run_tests.sh -j 4 config
 ```
 
 ## 📌 Versão e releases

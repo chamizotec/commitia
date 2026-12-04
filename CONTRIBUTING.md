@@ -79,8 +79,16 @@ shellcheck bin/commitia
 ### Testando
 
 ```bash
-# Execute os testes
+# Execute a suíte completa (paralela por padrão, limitada ao número de CPUs / teto 8)
 ./tests/run_tests.sh
+
+# Controle o paralelismo (-j / --jobs ou variável TEST_JOBS; -j 1 = modo sequencial)
+./tests/run_tests.sh -j 4
+./tests/run_tests.sh -j 1
+
+# Liste os testes disponíveis ou rode apenas um subconjunto por nome/padrão
+./tests/run_tests.sh --list
+./tests/run_tests.sh config update
 
 # Teste manual
 ./bin/commitia --dry-run
