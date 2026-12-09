@@ -2087,7 +2087,8 @@ generate_with_cursor() {
   full_prompt=$(build_cli_prompt "$1" argv)
 
   # --mode ask: somente leitura (sem edições nem comandos)
-  local args=(-p --mode ask --output-format text)
+  # --trust: confia no workspace sem o prompt interativo (não libera comandos; sem --force/--yolo)
+  local args=(-p --trust --mode ask --output-format text)
   [ -n "$COMMITIA_CURSOR_MODEL" ] && args+=(--model "$COMMITIA_CURSOR_MODEL")
 
   run_with_timeout cursor-agent "${args[@]}" "$full_prompt" 2>&1 </dev/null || true
