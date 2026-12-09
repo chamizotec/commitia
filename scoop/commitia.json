@@ -1,0 +1,21 @@
+{
+    "version": "1.0.20",
+    "description": "Gerador de mensagens de commit (Conventional Commits) com IA. Roda no Windows via Git Bash, sem WSL.",
+    "homepage": "https://github.com/chamizotec/commitia",
+    "license": "MIT",
+    "suggest": {
+        "Git para Windows (traz o Git Bash)": "git"
+    },
+    "url": "https://github.com/chamizotec/commitia/releases/download/v1.0.20/commitia-1.0.20-portable.zip",
+    "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "bin": "commitia.cmd",
+    "checkver": {
+        "github": "https://github.com/chamizotec/commitia"
+    },
+    "autoupdate": {
+        "url": "https://github.com/chamizotec/commitia/releases/download/v$version/commitia-$version-portable.zip",
+        "hash": {
+            "url": "$baseurl/SHA256SUMS"
+        }
+    }
+}

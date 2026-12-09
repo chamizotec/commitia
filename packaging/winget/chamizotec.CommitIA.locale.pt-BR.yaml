@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: chamizotec.CommitIA
+PackageVersion: 1.0.20
+PackageLocale: pt-BR
+Publisher: chamizotec
+PublisherUrl: https://github.com/chamizotec
+PublisherSupportUrl: https://github.com/chamizotec/commitia/issues
+PackageName: CommitIA
+PackageUrl: https://github.com/chamizotec/commitia
+License: MIT
+LicenseUrl: https://github.com/chamizotec/commitia/blob/main/LICENSE
+ShortDescription: Gerador de mensagens de commit (Conventional Commits) com IA, via Git Bash.
+Description: CommitIA analisa as alteracoes do Git e gera mensagens de commit semanticas usando provedores de IA (amp, OpenAI, Gemini, Ollama e CLIs como Cursor, Copilot, Claude Code, Codex e Gemini). Roda no Windows pelo Git Bash, sem WSL.
+Moniker: commitia
+Tags:
+  - git
+  - commit
+  - conventional-commits
+  - ai
+  - cli
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

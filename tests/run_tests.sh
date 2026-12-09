@@ -18,9 +18,18 @@ TESTS_PASSED=0
 TESTS_FAILED=0
 
 # Os testes nunca consultam a rede real: a checagem de nova versão fica desligada
-# por padrão (os testes dela a ligam explicitamente, com origem local/curl falso)
+# por padrão (os testes dela a ligam explicitamente, com origem local/curl falso).
+# Limpa variáveis herdadas do ambiente externo para garantir execuções herméticas.
 export COMMITIA_SKIP_UPDATE_CHECK=true
-unset COMMITIA_UPDATED_REEXEC COMMITIA_REPO_RAW_URL COMMITIA_TEST_FORCE_TTY
+unset COMMITIA_UPDATED_REEXEC COMMITIA_REPO_RAW_URL COMMITIA_TEST_FORCE_TTY \
+  COMMITIA_PROVIDER COMMITIA_LANGUAGE COMMITIA_AUTO_STAGE \
+  COMMITIA_LARGE_FILES COMMITIA_LARGE_FILE_LINES COMMITIA_LARGE_FILE_BYTES \
+  COMMITIA_LARGE_FILE_PATTERNS COMMITIA_SKIP_CLI_VERSION_CHECK \
+  COMMITIA_UPDATE_CHECK_INTERVAL_HOURS COMMITIA_CLI_TIMEOUT \
+  COMMITIA_MAX_DIFF_CHARS COMMITIA_ARG_MAX_CHARS \
+  COMMITIA_CURSOR_MODEL COMMITIA_COPILOT_MODEL COMMITIA_CLAUDE_MODEL \
+  COMMITIA_CODEX_MODEL COMMITIA_GEMINI_CLI_MODEL COMMITIA_GEMINI_MODEL \
+  COMMITIA_TEST_MARK
 
 pass() {
   echo -e "${GREEN}✓ PASS:${NC} $1"
@@ -30,6 +39,9 @@ pass() {
 fail() {
   echo -e "${RED}✗ FAIL:${NC} $1"
   TESTS_FAILED=$((TESTS_FAILED + 1))
+  if [ -n "${CURRENT_FAILS_FILE:-}" ]; then
+    printf '%s\t%s\n' "${CURRENT_TEST_NAME:-?}" "$1" >> "$CURRENT_FAILS_FILE"
+  fi
 }
 
 skip() {
@@ -170,7 +182,7 @@ fake_help_full() {
 # Cria git falso e CLIs falsas (respondem com ANSI + banner + mensagem)
 setup_fake_env() {
   FAKE_DIR=$(mktemp -d)
-  mkdir -p "$FAKE_DIR/git" "$FAKE_DIR/cli" "$FAKE_DIR/repo"
+  mkdir -p "$FAKE_DIR/git" "$FAKE_DIR/cli" "$FAKE_DIR/repo" "$FAKE_DIR/home"
 
   cat > "$FAKE_DIR/git/git" << 'EOF'
 #!/usr/bin/env bash
@@ -238,6 +250,7 @@ esac
 [ -n "$FAKE_UPDATE_NOFIX" ] || cp "$(dirname "$0")/$bin.help.new" "$(dirname "$0")/$bin.help"
 EOF3
   chmod +x "$FAKE_DIR"/git/git "$FAKE_DIR"/cli/*
+  export HOME="$FAKE_DIR/home"
   export FAKE_REPO="$FAKE_DIR/repo"
   export FAKE_NPM_LOG="$FAKE_DIR/npm.log"
 }
@@ -295,14 +308,13 @@ test_cli_provider_generates_message() {
 # FAKE_FAIL_MATCH e também com FAKE_FAIL_MATCH2 (padrão: qualquer um).
 # ----------------------------------------------------------------------------
 
-# Cria o ambiente: repo com um commit inicial, HOME isolado e CLI falsa
-setup_large_env() {
-  LG_DIR=$(mktemp -d)
-  mkdir -p "$LG_DIR/bin" "$LG_DIR/home" "$LG_DIR/out" "$LG_DIR/repo"
-  LG_REPO="$LG_DIR/repo"
+# Constrói um diretório base completo para testes de arquivos grandes/update/ignore
+build_large_env_dir() {
+  local target_dir="$1"
+  mkdir -p "$target_dir/bin" "$target_dir/home" "$target_dir/out" "$target_dir/repo"
 
-  fake_help_text claude > "$LG_DIR/bin/claude.help"
-  cat > "$LG_DIR/bin/claude" << 'EOF2'
+  fake_help_text claude > "$target_dir/bin/claude.help"
+  cat > "$target_dir/bin/claude" << 'EOF2'
 #!/usr/bin/env bash
 # --version / --help (validação de versão): não gravam prompt
 case "$*" in
@@ -325,16 +337,33 @@ if [ -n "$FAKE_FAIL_MATCH" ] \
 fi
 echo "feat(app): Adiciona recurso."
 EOF2
-  chmod +x "$LG_DIR/bin/claude"
+  chmod +x "$target_dir/bin/claude"
 
-  git -C "$LG_REPO" init -q
-  git -C "$LG_REPO" config user.email "test@test.com"
-  git -C "$LG_REPO" config user.name "Test"
-  git -C "$LG_REPO" config commit.gpgsign false
-  git -C "$LG_REPO" config core.hooksPath "$LG_REPO/.git/hooks"
-  echo "inicio" > "$LG_REPO/README.md"
-  git -C "$LG_REPO" add README.md
-  git -C "$LG_REPO" commit -q -m "chore: init"
+  git -C "$target_dir/repo" init -q
+  cat >> "$target_dir/repo/.git/config" << 'EOF_GITCFG'
+[user]
+	email = test@test.com
+	name = Test
+[commit]
+	gpgsign = false
+[core]
+	hooksPath = .git/hooks
+EOF_GITCFG
+  echo "inicio" > "$target_dir/repo/README.md"
+  git -C "$target_dir/repo" add README.md
+  git -C "$target_dir/repo" commit -q -m "chore: init"
+}
+
+# Cria o ambiente: repo com um commit inicial, HOME isolado e CLI falsa.
+# Quando $SUITE_LARGE_TEMPLATE existe, clona o template pré-inicializado via cp -R.
+setup_large_env() {
+  LG_DIR=$(mktemp -d)
+  if [ -n "${SUITE_LARGE_TEMPLATE:-}" ] && [ -d "$SUITE_LARGE_TEMPLATE" ]; then
+    cp -R "$SUITE_LARGE_TEMPLATE/." "$LG_DIR/"
+  else
+    build_large_env_dir "$LG_DIR"
+  fi
+  LG_REPO="$LG_DIR/repo"
 }
 
 teardown_large_env() {
@@ -352,12 +381,16 @@ lg_commitia() {
       *) break ;;
     esac
   done
-  LG_OUT=$( (cd "$LG_REPO" && { [ -z "${LG_STDIN+x}" ] || exec < <(printf '%b' "$LG_STDIN"); } && env -u FAKE_FAIL_MATCH -u FAKE_FAIL_MATCH2 -u FAKE_RUNTIME_ERROR -u COMMITIA_LARGE_FILES -u COMMITIA_LARGE_FILE_LINES \
+  local raw rc=0
+  raw=$(cd "$LG_REPO" && { [ -z "${LG_STDIN+x}" ] || exec < <(printf '%b' "$LG_STDIN"); } && env -u FAKE_FAIL_MATCH -u FAKE_FAIL_MATCH2 -u FAKE_RUNTIME_ERROR -u COMMITIA_LARGE_FILES -u COMMITIA_LARGE_FILE_LINES \
     -u COMMITIA_LARGE_FILE_BYTES -u COMMITIA_LARGE_FILE_PATTERNS \
     HOME="$LG_DIR/home" PATH="$LG_DIR/bin:$PATH" FAKE_OUT="$LG_DIR/out" \
-    ${envs[@]+"${envs[@]}"} "${LG_COMMITIA:-$COMMITIA}" --provider claude "$@" 2>&1; echo "RC=$?") | perl -pe 's/\e\[[0-9;]*m//g')
-  LG_RC=$(echo "$LG_OUT" | sed -n 's/^RC=//p')
-  LG_OUT=$(echo "$LG_OUT" | sed '/^RC=[0-9]*$/d')
+    ${envs[@]+"${envs[@]}"} "${LG_COMMITIA:-$COMMITIA}" --provider claude "$@" 2>&1) || rc=$?
+  LG_RC="$rc"
+  case "$raw" in
+    *$'\033'*) LG_OUT=$(printf '%s\n' "$raw" | strip_ansi) ;;
+    *) LG_OUT="$raw" ;;
+  esac
 }
 
 lg_git() { git -C "$LG_REPO" "$@"; }
@@ -878,6 +911,17 @@ test_cli_outdated_large_files_summary_fallback() {
 # interativo simulado com COMMITIA_TEST_FORCE_TTY e a resposta em stdin)
 # ----------------------------------------------------------------------------
 
+# URL file:// de um diretório local. No Windows (Git Bash) o curl é nativo e não
+# entende caminhos como /tmp/...; cygpath -m converte para C:/Users/... (no
+# macOS/Linux não há cygpath e o caminho é usado como está).
+file_url() {
+  if command -v cygpath &>/dev/null; then
+    printf 'file:///%s' "$(cygpath -m "$1")"
+  else
+    printf 'file://%s' "$1"
+  fi
+}
+
 # Cópia do commitia com outra VERSION; imprime "EXEC-VERSAO-<versão>" quando
 # COMMITIA_TEST_MARK está definido (prova qual versão rodou)
 make_commitia_copy() {
@@ -904,7 +948,7 @@ teardown_update_env() {
 
 # commitia instalado (cópia) com checagem de versão ligada e terminal simulado
 up_commitia() {
-  lg_commitia COMMITIA_SKIP_UPDATE_CHECK=false COMMITIA_REPO_RAW_URL="file://$LG_DIR/remote" \
+  lg_commitia COMMITIA_SKIP_UPDATE_CHECK=false COMMITIA_REPO_RAW_URL="$(file_url "$LG_DIR/remote")" \
     COMMITIA_TEST_FORCE_TTY=true COMMITIA_TEST_MARK=1 "$@"
 }
 
@@ -1133,11 +1177,11 @@ test_update_not_on_help_version_update() {
   make_fake_curl
   local out
   out=$(cd "$LG_REPO" && env HOME="$LG_DIR/home" PATH="$LG_DIR/bin:$PATH" COMMITIA_SKIP_UPDATE_CHECK=false \
-    COMMITIA_TEST_FORCE_TTY=true COMMITIA_REPO_RAW_URL="file://$LG_DIR/remote" \
+    COMMITIA_TEST_FORCE_TTY=true COMMITIA_REPO_RAW_URL="$(file_url "$LG_DIR/remote")" \
     "$LG_DIR/inst/commitia" --version 2>&1 </dev/null)
   expect_contains "--version funciona" "$out" "CommitIA v1.0.0"
   out=$(cd "$LG_REPO" && env HOME="$LG_DIR/home" PATH="$LG_DIR/bin:$PATH" COMMITIA_SKIP_UPDATE_CHECK=false \
-    COMMITIA_TEST_FORCE_TTY=true COMMITIA_REPO_RAW_URL="file://$LG_DIR/remote" \
+    COMMITIA_TEST_FORCE_TTY=true COMMITIA_REPO_RAW_URL="$(file_url "$LG_DIR/remote")" \
     "$LG_DIR/inst/commitia" --help 2>&1 </dev/null)
   expect_contains "--help documenta COMMITIA_SKIP_UPDATE_CHECK" "$out" "COMMITIA_SKIP_UPDATE_CHECK"
   expect_contains "--help documenta COMMITIA_UPDATE_CHECK_INTERVAL_HOURS" "$out" "COMMITIA_UPDATE_CHECK_INTERVAL_HOURS"
@@ -1148,7 +1192,7 @@ test_update_not_on_help_version_update() {
   # --update: usa o commitia do PATH, pergunta uma vez (próprio prompt) e reinstala
   setup_update_env
   out=$(cd "$LG_REPO" && printf 's' | env HOME="$LG_DIR/home" PATH="$LG_DIR/inst:$PATH" \
-    COMMITIA_REPO_RAW_URL="file://$LG_DIR/remote" COMMITIA_SKIP_UPDATE_CHECK=false \
+    COMMITIA_REPO_RAW_URL="$(file_url "$LG_DIR/remote")" COMMITIA_SKIP_UPDATE_CHECK=false \
     "$LG_DIR/inst/commitia" --update 2>&1 | strip_ansi)
   expect_contains "--update: informa as versões" "$out" "Versão remota: 9.9.9"
   expect_contains "--update: atualiza com sucesso" "$out" "Atualizado com sucesso para a versão 9.9.9"
@@ -1156,10 +1200,10 @@ test_update_not_on_help_version_update() {
   expect_not_contains "--update: não dispara a checagem automática" "$out" "Nova versão"
   # Já na última versão: informa; --force reinstala
   out=$(cd "$LG_REPO" && printf 's' | env HOME="$LG_DIR/home" PATH="$LG_DIR/inst:$PATH" \
-    COMMITIA_REPO_RAW_URL="file://$LG_DIR/remote" "$LG_DIR/inst/commitia" --update 2>&1 | strip_ansi)
+    COMMITIA_REPO_RAW_URL="$(file_url "$LG_DIR/remote")" "$LG_DIR/inst/commitia" --update 2>&1 | strip_ansi)
   expect_contains "--update: já na versão mais recente" "$out" "Você já está na versão mais recente"
   out=$(cd "$LG_REPO" && printf 's' | env HOME="$LG_DIR/home" PATH="$LG_DIR/inst:$PATH" \
-    COMMITIA_REPO_RAW_URL="file://$LG_DIR/remote" "$LG_DIR/inst/commitia" --update --force 2>&1 | strip_ansi)
+    COMMITIA_REPO_RAW_URL="$(file_url "$LG_DIR/remote")" "$LG_DIR/inst/commitia" --update --force 2>&1 | strip_ansi)
   expect_contains "--update --force: reinstala" "$out" "Reinstalar a mesma versão 9.9.9"
   expect_contains "--update --force: conclui" "$out" "Atualizado com sucesso"
   teardown_update_env
@@ -1361,6 +1405,7 @@ test_skill() {
 # (o script chama main ao final, então não pode ser carregado com 'source').
 setup_ignore_harness() {
   IG_HARNESS=$(mktemp)
+  IG_TMP_FILE=$(mktemp)
   {
     echo 'warn() { echo "WARN: $*" >&2; }'
     echo 'info() { :; }'
@@ -1370,35 +1415,25 @@ setup_ignore_harness() {
       awk -v n="$fn" '$0 ~ "^" n "\\(\\) \\{" {p=1} p {print} p && /^\}/ {p=0}' "$COMMITIA"
     done
   } > "$IG_HARNESS"
+  # shellcheck disable=SC1090
+  source "$IG_HARNESS"
 }
 
 # Conteúdo do .commitiaignore ($1), tipo de regra ($2: manual|noai), caminho ($3) -> yes|no
 ig_match() {
-  local f result
-  f=$(mktemp)
-  printf '%b' "$1" > "$f"
-  result=$(bash -c '
-    source "$1"
-    parse_ignore_file "$2"
-    case "$3" in
-      manual) is_manual_only_path "$4" ;;
-      noai) is_ai_excluded_path "$4" ;;
-    esac && echo yes || echo no' _ "$IG_HARNESS" "$f" "$2" "$3" 2>/dev/null)
-  rm -f "$f"
-  echo "$result"
+  printf '%b' "$1" > "$IG_TMP_FILE"
+  parse_ignore_file "$IG_TMP_FILE" 2>/dev/null
+  case "$2" in
+    manual) is_manual_only_path "$3" ;;
+    noai) is_ai_excluded_path "$3" ;;
+  esac && echo yes || echo no
 }
 
 # Quantidade de regras lidas: "<manual> <noai>"
 ig_counts() {
-  local f result
-  f=$(mktemp)
-  printf '%b' "$1" > "$f"
-  result=$(bash -c '
-    source "$1"
-    parse_ignore_file "$2"
-    echo "${#IGNORE_MANUAL_RES[@]} ${#IGNORE_NOAI_RES[@]}"' _ "$IG_HARNESS" "$f" 2>/dev/null)
-  rm -f "$f"
-  echo "$result"
+  printf '%b' "$1" > "$IG_TMP_FILE"
+  parse_ignore_file "$IG_TMP_FILE" 2>/dev/null
+  echo "${#IGNORE_MANUAL_RES[@]} ${#IGNORE_NOAI_RES[@]}"
 }
 
 test_ignore_parsing() {
@@ -1463,7 +1498,7 @@ test_ignore_parsing() {
   expect_eq "Glob: a mesma sintaxe vale para '+'" "$(ig_match '+dist/**\n' noai dist/app.js)" "yes"
   expect_eq "Glob: '+' com *.lock em subpasta" "$(ig_match '+*.lock\n' noai web/yarn.lock)" "yes"
 
-  rm -f "$IG_HARNESS"
+  rm -f "$IG_HARNESS" "$IG_TMP_FILE"
 }
 
 # Cria o .commitiaignore e o commita (baseline: 2 commits no repositório)
@@ -1796,12 +1831,15 @@ teardown_config_env() {
 # Executa "commitia --config ..." com HOME isolado, dentro do repo temporário
 # (ou em $CF_WORKDIR). Saída sem ANSI em $CF_OUT e código de saída em $CF_RC.
 cfg() {
-  local out
-  out=$( (cd "${CF_WORKDIR:-$CF_REPO}" && env -u COMMITIA_PROVIDER -u COMMITIA_LANGUAGE -u COMMITIA_AUTO_STAGE \
-    -u COMMITIA_LARGE_FILES -u COMMITIA_CLAUDE_MODEL -u COMMITIA_CLI_TIMEOUT \
-    HOME="$CF_HOME" "$COMMITIA" --config "$@" 2>&1; echo "RC=$?") | perl -pe 's/\e\[[0-9;]*m//g')
-  CF_RC=$(echo "$out" | sed -n 's/^RC=//p')
-  CF_OUT=$(echo "$out" | sed '/^RC=[0-9]*$/d')
+  local out rc=0
+  out=$(cd "${CF_WORKDIR:-$CF_REPO}" && unset COMMITIA_PROVIDER COMMITIA_LANGUAGE COMMITIA_AUTO_STAGE \
+    COMMITIA_LARGE_FILES COMMITIA_CLAUDE_MODEL COMMITIA_CLI_TIMEOUT && \
+    HOME="$CF_HOME" exec "$COMMITIA" --config "$@" 2>&1) || rc=$?
+  CF_RC="$rc"
+  case "$out" in
+    *$'\033'*) CF_OUT=$(printf '%s\n' "$out" | strip_ansi) ;;
+    *) CF_OUT="$out" ;;
+  esac
 }
 
 cf_global() { cat "$CF_HOME/.commitiarc" 2>/dev/null | tr -d '\r'; }
@@ -1931,7 +1969,8 @@ test_config() {
 test_config_is_used() {
   large_tests_available || return 0
   # CLIs falsas não listam as flags exigidas no --help: testa só a configuração
-  local -x COMMITIA_SKIP_CLI_VERSION_CHECK=true
+  local COMMITIA_SKIP_CLI_VERSION_CHECK=true
+  export COMMITIA_SKIP_CLI_VERSION_CHECK
   setup_config_env
   cat > "$CF_DIR/bin/claude" << 'EOF2'
 #!/usr/bin/env bash
@@ -1960,7 +1999,8 @@ EOF2
 test_cli_argv_limit() {
   large_tests_available || return 0
   # CLI falsa não lista as flags exigidas no --help: testa só o limite de argv
-  local -x COMMITIA_SKIP_CLI_VERSION_CHECK=true
+  local COMMITIA_SKIP_CLI_VERSION_CHECK=true
+  export COMMITIA_SKIP_CLI_VERSION_CHECK
   setup_config_env
   # Copilot falso: grava o tamanho do último argumento (o prompt) e responde
   cat > "$CF_DIR/bin/copilot" << 'EOF2'
@@ -2008,7 +2048,8 @@ EOF2
 test_errors_on_terminal() {
   large_tests_available || return 0
   # CLIs falsas não listam as flags exigidas no --help: testa só a exibição de erros
-  local -x COMMITIA_SKIP_CLI_VERSION_CHECK=true
+  local COMMITIA_SKIP_CLI_VERSION_CHECK=true
+  export COMMITIA_SKIP_CLI_VERSION_CHECK
   setup_config_env
   git -C "$CF_REPO" config user.email t@t.t
   git -C "$CF_REPO" config user.name teste
@@ -2043,95 +2084,567 @@ EOF2
 }
 
 # ----------------------------------------------------------------------------
-# Execução
+# Execução (sequencial com -j 1 ou paralela com workers isolados; Bash 3.2+)
 # ----------------------------------------------------------------------------
 
+# Ordem canônica da suíte (a saída final sempre segue esta ordem)
+ALL_TESTS=(
+  test_help
+  test_version
+  test_invalid_option
+  test_not_git_repo
+  test_dry_run
+  test_skill
+  test_unknown_provider
+  test_cli_provider_missing_binary
+  test_cli_provider_generates_message
+  test_cli_outdated_preventive
+  test_cli_outdated_runtime
+  test_cli_up_to_date
+  test_cli_outdated_large_files_first_attempt
+  test_cli_outdated_large_files_summary_fallback
+  test_cli_update_accept
+  test_cli_update_decline_and_failures
+  test_update_accept
+  test_update_decline
+  test_update_offline
+  test_update_cache
+  test_update_non_interactive
+  test_update_loop_guard_and_skip
+  test_update_dry_run
+  test_update_failure_continues
+  test_update_semver
+  test_update_not_on_help_version_update
+  test_update_dev_checkout_not_overwritten
+  test_large_none
+  test_large_split_lockfile
+  test_large_only_lockfiles
+  test_large_single_lockfile
+  test_large_by_lines
+  test_large_by_bytes_diff
+  test_large_binary
+  test_large_fallback_summary
+  test_large_no_session_commit_goes_to_last_resort
+  test_large_last_resort
+  test_large_dry_run
+  test_large_small_failure_restores
+  test_large_commit_hook_failure
+  test_large_amend
+  test_large_disabled_and_config
+  test_large_files_argument
+  test_large_interactive
+  test_large_special_names_and_deletion
+  test_large_unborn_repo
+  test_ignore_parsing
+  test_ignore_absent_file
+  test_ignore_plus_committed_but_not_sent_to_ai
+  test_ignore_plus_glob_and_dir
+  test_ignore_plus_only_files
+  test_ignore_plus_large_file_not_split
+  test_ignore_plus_large_fallback_summary_omits_content
+  test_ignore_plain_not_auto_added
+  test_ignore_plain_tracked_modified_not_added
+  test_ignore_plain_deleted_not_added
+  test_ignore_plain_only_changes_errors
+  test_ignore_plain_manually_staged_is_committed
+  test_ignore_plain_manually_staged_with_file_arg
+  test_ignore_plain_dir_arg_skips_ignored
+  test_ignore_plain_explicit_file_arg_is_added
+  test_ignore_plain_no_stage_option
+  test_ignore_precedence_both_rules
+  test_ignore_precedence_ai_only_when_staged
+  test_ignore_dry_run_keeps_rules
+  test_ignore_comments_and_blank_lines_integration
+  test_ignore_negation_warns
+  test_ignore_help_documents_file
+  test_config
+  test_config_is_used
+  test_cli_argv_limit
+  test_errors_on_terminal
+)
+
+# Testes que dependem de recursos exclusivos globais (portas fixas, etc.) podem
+# ser listados aqui para rodar fora do pool paralelo, mantendo a posição na saída.
+SEQUENTIAL_TESTS=()
+
+# Testes mais custosos (medidos em profiling) despachados primeiro no modo paralelo
+# para evitar cauda longa (ex.: test_config ficar sozinho no final). A impressão
+# final continua seguindo estritamente a ordem de ALL_TESTS.
+HEAVY_TESTS_FIRST=(
+  test_config
+  test_large_last_resort
+  test_cli_update_accept
+  test_cli_outdated_runtime
+  test_update_cache
+  test_update_semver
+  test_cli_outdated_preventive
+  test_large_disabled_and_config
+  test_cli_update_decline_and_failures
+  test_large_special_names_and_deletion
+  test_update_loop_guard_and_skip
+  test_cli_up_to_date
+  test_cli_provider_generates_message
+  test_update_accept
+  test_large_by_lines
+  test_ignore_parsing
+  test_large_interactive
+  test_update_failure_continues
+  test_ignore_plus_large_fallback_summary_omits_content
+  test_large_fallback_summary
+  test_ignore_precedence_both_rules
+  test_cli_outdated_large_files_summary_fallback
+  test_update_offline
+  test_skill
+  test_errors_on_terminal
+)
+
+detect_default_jobs() {
+  local n="" max_jobs=8
+  # No Windows (Git Bash/MSYS2), cada worker empilha vários processos em msys-2.0.dll
+  # e nproc inclui threads Hyper-Threading; teto 4 evita contenção de fork/CPU.
+  case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*) max_jobs=4 ;;
+  esac
+  if command -v nproc &>/dev/null; then
+    n=$(nproc 2>/dev/null || true)
+  fi
+  if [ -z "$n" ] && command -v getconf &>/dev/null; then
+    n=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)
+  fi
+  if [ -z "$n" ] && command -v sysctl &>/dev/null; then
+    n=$(sysctl -n hw.ncpu 2>/dev/null || true)
+  fi
+  if [ -z "$n" ] && [ -n "${NUMBER_OF_PROCESSORS:-}" ]; then
+    n="$NUMBER_OF_PROCESSORS"
+  fi
+  case "$n" in
+    ''|*[!0-9]*) n=4 ;;
+  esac
+  [ "$n" -lt 1 ] && n=1
+  [ "$n" -gt "$max_jobs" ] && n="$max_jobs"
+  echo "$n"
+}
+
+validate_jobs_value() {
+  local val="$1" src="$2"
+  case "$val" in
+    ''|*[!0-9]*|0)
+      echo -e "${RED}Erro:${NC} número inválido de jobs em $src: '$val' (use inteiro >= 1)" >&2
+      exit 2
+      ;;
+  esac
+}
+
+print_runner_help() {
+  cat << 'EOF'
+Uso: ./tests/run_tests.sh [opções] [filtro...]
+
+Opções:
+  -j, --jobs <N>   Número de jobs em paralelo (padrão: CPUs detectadas, teto 8 no Unix / 4 no Windows; -j 1 = sequencial)
+  -l, --list       Lista as funções de teste (respeitando filtros, se informados) e sai
+  -h, --help       Mostra esta ajuda
+
+Ambiente:
+  TEST_JOBS        Número padrão de jobs quando -j/--jobs não é informado
+
+Filtros:
+  Um ou mais padrões para selecionar funções test_* pelo nome (substring, glob com * ? [...]
+  ou âncoras ^início / fim$). Exemplos:
+    ./tests/run_tests.sh config
+    ./tests/run_tests.sh -j 4 update ignore_plus
+    ./tests/run_tests.sh --list large
+EOF
+}
+
+match_single_filter() {
+  local fn="$1" pat="$2"
+  local anchored_start=false anchored_end=false
+  case "$pat" in ^*) anchored_start=true; pat="${pat#^}" ;; esac
+  case "$pat" in *\$) anchored_end=true; pat="${pat%\$}" ;; esac
+
+  if [ "$anchored_start" = true ] && [ "$anchored_end" = true ]; then
+    [ "$fn" = "$pat" ] || [ "${fn#test_}" = "$pat" ]
+    return $?
+  elif [ "$anchored_start" = true ]; then
+    case "$fn" in "$pat"*) return 0 ;; esac
+    case "${fn#test_}" in "$pat"*) return 0 ;; esac
+    return 1
+  elif [ "$anchored_end" = true ]; then
+    case "$fn" in *"$pat") return 0 ;; esac
+    return 1
+  fi
+
+  case "$pat" in
+    *\**|*\?*|*\[*)
+      # shellcheck disable=SC2254
+      case "$fn" in $pat) return 0 ;; esac
+      # shellcheck disable=SC2254
+      case "${fn#test_}" in $pat) return 0 ;; esac
+      return 1
+      ;;
+    *)
+      case "$fn" in *"$pat"*) return 0 ;; esac
+      return 1
+      ;;
+  esac
+}
+
+matches_filters() {
+  local fn="$1" f
+  if [ ${#TEST_FILTERS[@]} -eq 0 ]; then
+    return 0
+  fi
+  for f in "${TEST_FILTERS[@]}"; do
+    if match_single_filter "$fn" "$f"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_sequential_test() {
+  local target="$1" item
+  for item in ${SEQUENTIAL_TESTS[@]+"${SEQUENTIAL_TESTS[@]}"}; do
+    [ "$item" = "$target" ] && return 0
+  done
+  return 1
+}
+
+now_ms() {
+  if command -v perl &>/dev/null; then
+    perl -MTime::HiRes=time -e 'printf "%d\n", int(time() * 1000)' 2>/dev/null && return 0
+  fi
+  echo "$(( $(date +%s) * 1000 ))"
+}
+
+# Parse de argumentos da suíte
+CLI_JOBS=""
+LIST_ONLY=false
+TEST_FILTERS=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -j|--jobs)
+      if [ $# -lt 2 ]; then
+        echo -e "${RED}Erro:${NC} $1 requer um número (ex.: $1 4)" >&2
+        exit 2
+      fi
+      CLI_JOBS="$2"
+      shift 2
+      ;;
+    -j*)
+      CLI_JOBS="${1#-j}"
+      shift
+      ;;
+    --jobs=*)
+      CLI_JOBS="${1#--jobs=}"
+      shift
+      ;;
+    -l|--list)
+      LIST_ONLY=true
+      shift
+      ;;
+    -h|--help)
+      print_runner_help
+      exit 0
+      ;;
+    --)
+      shift
+      while [ $# -gt 0 ]; do
+        TEST_FILTERS+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      echo -e "${RED}Erro:${NC} opção desconhecida em run_tests.sh: $1 (use --help)" >&2
+      exit 2
+      ;;
+    *)
+      TEST_FILTERS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ -n "$CLI_JOBS" ]; then
+  validate_jobs_value "$CLI_JOBS" "-j/--jobs"
+  JOBS="$CLI_JOBS"
+elif [ -n "${TEST_JOBS:-}" ]; then
+  validate_jobs_value "$TEST_JOBS" "TEST_JOBS"
+  JOBS="$TEST_JOBS"
+else
+  JOBS=$(detect_default_jobs)
+fi
+
+# Seleciona testes conforme os filtros mantendo a ordem original
+SELECTED_TESTS=()
+for _fn in "${ALL_TESTS[@]}"; do
+  if matches_filters "$_fn"; then
+    SELECTED_TESTS+=("$_fn")
+  fi
+done
+
+if [ "$LIST_ONLY" = true ]; then
+  if [ ${#SELECTED_TESTS[@]} -eq 0 ]; then
+    echo -e "${RED}Nenhum teste encontrado para o filtro:${NC} ${TEST_FILTERS[*]}" >&2
+    exit 1
+  fi
+  for _fn in "${SELECTED_TESTS[@]}"; do
+    echo "$_fn"
+  done
+  exit 0
+fi
+
+TOTAL_SELECTED=${#SELECTED_TESTS[@]}
+if [ "$TOTAL_SELECTED" -eq 0 ]; then
+  echo -e "${RED}Nenhum teste encontrado para o filtro:${NC} ${TEST_FILTERS[*]}" >&2
+  exit 1
+fi
+
+SUITE_TMP=$(mktemp -d)
+mkdir -p "$SUITE_TMP/work" "$SUITE_TMP/out" "$SUITE_TMP/meta" "$SUITE_TMP/fails" "$SUITE_TMP/claim"
+WORKER_PIDS=()
+
+cleanup_suite() {
+  local pid
+  for pid in ${WORKER_PIDS[@]+"${WORKER_PIDS[@]}"}; do
+    kill "$pid" 2>/dev/null || true
+  done
+  [ -n "${SUITE_TMP:-}" ] && rm -rf "$SUITE_TMP" 2>/dev/null || true
+}
+trap 'cleanup_suite' EXIT
+trap 'cleanup_suite; exit 130' INT TERM
+
+# Executa uma função test_* em subshell isolado (HOME, TMPDIR e diretório próprios).
+# $1: índice em SELECTED_TESTS; $2: nome da função; $3: "capture" (paralelo) ou "direct" (-j 1)
+run_one_test() {
+  local idx="$1" fn="$2" mode="$3"
+  local t_dir="$SUITE_TMP/work/$idx"
+  local out_file="$SUITE_TMP/out/$idx"
+  local meta_file="$SUITE_TMP/meta/$idx"
+  local fails_file="$SUITE_TMP/fails/$idx"
+  mkdir -p "$t_dir/home" "$t_dir/tmp" "$t_dir/cwd"
+  : > "$fails_file"
+
+  local rc=0
+  set +e
+  if [ "$mode" = "capture" ]; then
+    (
+      set -e
+      export HOME="$t_dir/home"
+      export TMPDIR="$t_dir/tmp"
+      cd "$t_dir/cwd"
+      CURRENT_TEST_NAME="$fn"
+      CURRENT_FAILS_FILE="$fails_file"
+      TESTS_PASSED=0
+      TESTS_FAILED=0
+      trap 'ec=$?; printf "RC=%d\nPASSED=%d\nFAILED=%d\n" "$ec" "$TESTS_PASSED" "$TESTS_FAILED" > "'"$meta_file"'"' EXIT
+      "$fn"
+    ) > "$out_file" 2>&1
+    rc=$?
+  else
+    (
+      set -e
+      export HOME="$t_dir/home"
+      export TMPDIR="$t_dir/tmp"
+      cd "$t_dir/cwd"
+      CURRENT_TEST_NAME="$fn"
+      CURRENT_FAILS_FILE="$fails_file"
+      TESTS_PASSED=0
+      TESTS_FAILED=0
+      trap 'ec=$?; printf "RC=%d\nPASSED=%d\nFAILED=%d\n" "$ec" "$TESTS_PASSED" "$TESTS_FAILED" > "'"$meta_file"'"' EXIT
+      "$fn"
+    )
+    rc=$?
+  fi
+  set -e
+
+  if [ ! -f "$meta_file" ]; then
+    printf "RC=%d\nPASSED=0\nFAILED=0\n" "${rc:-1}" > "$meta_file"
+  fi
+  rm -rf "$t_dir" 2>/dev/null || true
+  return 0
+}
+
+SUITE_START_MS=$(now_ms)
+
+# Pré-cria uma única vez o template git/CLI falsa usado por setup_large_env (~56x)
+SUITE_LARGE_TEMPLATE=""
+if [ "$TOTAL_SELECTED" -gt 1 ] && git --version &>/dev/null; then
+  SUITE_LARGE_TEMPLATE="$SUITE_TMP/lg_template"
+  (
+    export HOME="$SUITE_TMP"
+    build_large_env_dir "$SUITE_LARGE_TEMPLATE"
+  )
+fi
+
+EFFECTIVE_JOBS="$JOBS"
+[ "$EFFECTIVE_JOBS" -gt "$TOTAL_SELECTED" ] && EFFECTIVE_JOBS="$TOTAL_SELECTED"
+
 echo ""
 echo "====================================="
-echo "  Testes do CommitIA"
+if [ "$EFFECTIVE_JOBS" -le 1 ]; then
+  echo "  Testes do CommitIA ($TOTAL_SELECTED teste(s), sequencial)"
+else
+  echo "  Testes do CommitIA ($TOTAL_SELECTED teste(s), $EFFECTIVE_JOBS jobs)"
+fi
 echo "====================================="
 echo ""
 
-test_help
-test_version
-test_invalid_option
-test_not_git_repo
-test_dry_run
-test_skill
-test_unknown_provider
-test_cli_provider_missing_binary
-test_cli_provider_generates_message
-test_cli_outdated_preventive
-test_cli_outdated_runtime
-test_cli_up_to_date
-test_cli_outdated_large_files_first_attempt
-test_cli_outdated_large_files_summary_fallback
-test_cli_update_accept
-test_cli_update_decline_and_failures
-test_update_accept
-test_update_decline
-test_update_offline
-test_update_cache
-test_update_non_interactive
-test_update_loop_guard_and_skip
-test_update_dry_run
-test_update_failure_continues
-test_update_semver
-test_update_not_on_help_version_update
-test_update_dev_checkout_not_overwritten
-test_large_none
-test_large_split_lockfile
-test_large_only_lockfiles
-test_large_single_lockfile
-test_large_by_lines
-test_large_by_bytes_diff
-test_large_binary
-test_large_fallback_summary
-test_large_no_session_commit_goes_to_last_resort
-test_large_last_resort
-test_large_dry_run
-test_large_small_failure_restores
-test_large_commit_hook_failure
-test_large_amend
-test_large_disabled_and_config
-test_large_files_argument
-test_large_interactive
-test_large_special_names_and_deletion
-test_large_unborn_repo
-test_ignore_parsing
-test_ignore_absent_file
-test_ignore_plus_committed_but_not_sent_to_ai
-test_ignore_plus_glob_and_dir
-test_ignore_plus_only_files
-test_ignore_plus_large_file_not_split
-test_ignore_plus_large_fallback_summary_omits_content
-test_ignore_plain_not_auto_added
-test_ignore_plain_tracked_modified_not_added
-test_ignore_plain_deleted_not_added
-test_ignore_plain_only_changes_errors
-test_ignore_plain_manually_staged_is_committed
-test_ignore_plain_manually_staged_with_file_arg
-test_ignore_plain_dir_arg_skips_ignored
-test_ignore_plain_explicit_file_arg_is_added
-test_ignore_plain_no_stage_option
-test_ignore_precedence_both_rules
-test_ignore_precedence_ai_only_when_staged
-test_ignore_dry_run_keeps_rules
-test_ignore_comments_and_blank_lines_integration
-test_ignore_negation_warns
-test_ignore_help_documents_file
-test_config
-test_config_is_used
-test_cli_argv_limit
-test_errors_on_terminal
+TESTS_PASSED=0
+TESTS_FAILED=0
+
+if [ "$EFFECTIVE_JOBS" -le 1 ]; then
+  # Modo sequencial (-j 1): imprime em tempo real mantendo a ordem original
+  _idx=0
+  while [ "$_idx" -lt "$TOTAL_SELECTED" ]; do
+    _fn="${SELECTED_TESTS[$_idx]}"
+    run_one_test "$_idx" "$_fn" "direct"
+    _t_rc=0; _t_pass=0; _t_fail=0
+    while IFS='=' read -r _k _v; do
+      _v="${_v%$'\r'}"
+      case "$_k" in
+        RC) _t_rc="$_v" ;;
+        PASSED) _t_pass="$_v" ;;
+        FAILED) _t_fail="$_v" ;;
+      esac
+    done < "$SUITE_TMP/meta/$_idx"
+    if [ "$_t_rc" -ne 0 ] && [ "$_t_fail" -eq 0 ]; then
+      echo -e "${RED}✗ FAIL:${NC} $_fn abortou inesperadamente (código $_t_rc)"
+      printf '%s\t%s\n' "$_fn" "abortou inesperadamente (código $_t_rc)" >> "$SUITE_TMP/fails/$_idx"
+      _t_fail=1
+    fi
+    TESTS_PASSED=$((TESTS_PASSED + _t_pass))
+    TESTS_FAILED=$((TESTS_FAILED + _t_fail))
+    _idx=$((_idx + 1))
+  done
+else
+  # Modo paralelo: monta fila priorizando testes longos (LPT) e isola sequenciais
+  PARALLEL_QUEUE=()
+  SEQ_QUEUE=()
+  QUEUE_ADDED=()
+
+  _idx=0
+  while [ "$_idx" -lt "$TOTAL_SELECTED" ]; do
+    QUEUE_ADDED+=("0")
+    if is_sequential_test "${SELECTED_TESTS[$_idx]}"; then
+      SEQ_QUEUE+=("$_idx")
+      QUEUE_ADDED[$_idx]="1"
+    fi
+    _idx=$((_idx + 1))
+  done
+
+  for _heavy in "${HEAVY_TESTS_FIRST[@]}"; do
+    _idx=0
+    while [ "$_idx" -lt "$TOTAL_SELECTED" ]; do
+      if [ "${QUEUE_ADDED[$_idx]}" = "0" ] && [ "${SELECTED_TESTS[$_idx]}" = "$_heavy" ]; then
+        PARALLEL_QUEUE+=("$_idx")
+        QUEUE_ADDED[$_idx]="1"
+        break
+      fi
+      _idx=$((_idx + 1))
+    done
+  done
+
+  _idx=0
+  while [ "$_idx" -lt "$TOTAL_SELECTED" ]; do
+    if [ "${QUEUE_ADDED[$_idx]}" = "0" ]; then
+      PARALLEL_QUEUE+=("$_idx")
+      QUEUE_ADDED[$_idx]="1"
+    fi
+    _idx=$((_idx + 1))
+  done
+
+  PARALLEL_TOTAL=${#PARALLEL_QUEUE[@]}
+  POOL_JOBS="$EFFECTIVE_JOBS"
+  [ "$POOL_JOBS" -gt "$PARALLEL_TOTAL" ] && POOL_JOBS="$PARALLEL_TOTAL"
+
+  worker_loop() {
+    local q=0 orig_idx fn
+    while [ "$q" -lt "$PARALLEL_TOTAL" ]; do
+      if mkdir "$SUITE_TMP/claim/$q" 2>/dev/null; then
+        orig_idx="${PARALLEL_QUEUE[$q]}"
+        fn="${SELECTED_TESTS[$orig_idx]}"
+        run_one_test "$orig_idx" "$fn" "capture"
+      fi
+      q=$((q + 1))
+    done
+  }
+
+  _w=1
+  while [ "$_w" -le "$POOL_JOBS" ]; do
+    worker_loop &
+    WORKER_PIDS+=("$!")
+    _w=$((_w + 1))
+  done
+
+  for _pid in ${WORKER_PIDS[@]+"${WORKER_PIDS[@]}"}; do
+    wait "$_pid" || true
+  done
+  WORKER_PIDS=()
+
+  for _seq_idx in ${SEQ_QUEUE[@]+"${SEQ_QUEUE[@]}"}; do
+    run_one_test "$_seq_idx" "${SELECTED_TESTS[$_seq_idx]}" "capture"
+  done
+
+  # Imprime a saída na ordem original e agrega os contadores
+  _idx=0
+  while [ "$_idx" -lt "$TOTAL_SELECTED" ]; do
+    _fn="${SELECTED_TESTS[$_idx]}"
+    _t_rc=0; _t_pass=0; _t_fail=0
+    if [ -f "$SUITE_TMP/meta/$_idx" ]; then
+      while IFS='=' read -r _k _v; do
+        _v="${_v%$'\r'}"
+        case "$_k" in
+          RC) _t_rc="$_v" ;;
+          PASSED) _t_pass="$_v" ;;
+          FAILED) _t_fail="$_v" ;;
+        esac
+      done < "$SUITE_TMP/meta/$_idx"
+    else
+      _t_rc=1
+    fi
+    if [ -s "$SUITE_TMP/out/$_idx" ]; then
+      cat "$SUITE_TMP/out/$_idx"
+    fi
+    if [ "$_t_rc" -ne 0 ] && [ "$_t_fail" -eq 0 ]; then
+      echo -e "${RED}✗ FAIL:${NC} $_fn abortou inesperadamente (código $_t_rc)"
+      printf '%s\t%s\n' "$_fn" "abortou inesperadamente (código $_t_rc)" >> "$SUITE_TMP/fails/$_idx"
+      _t_fail=1
+    fi
+    TESTS_PASSED=$((TESTS_PASSED + _t_pass))
+    TESTS_FAILED=$((TESTS_FAILED + _t_fail))
+    _idx=$((_idx + 1))
+  done
+fi
+
+SUITE_END_MS=$(now_ms)
+SUITE_ELAPSED_MS=$((SUITE_END_MS - SUITE_START_MS))
+[ "$SUITE_ELAPSED_MS" -lt 0 ] && SUITE_ELAPSED_MS=0
+SUITE_ELAPSED_STR="$(printf '%d.%ds' "$((SUITE_ELAPSED_MS / 1000))" "$(( (SUITE_ELAPSED_MS % 1000) / 100 ))")"
+
+if [ "$TESTS_FAILED" -gt 0 ]; then
+  echo ""
+  echo -e "${RED}Falhas encontradas:${NC}"
+  _idx=0
+  while [ "$_idx" -lt "$TOTAL_SELECTED" ]; do
+    if [ -s "$SUITE_TMP/fails/$_idx" ]; then
+      while IFS=$'\t' read -r _f_fn _f_msg; do
+        _f_msg="${_f_msg%$'\r'}"
+        echo -e "  ${RED}✗${NC} [$_f_fn] $_f_msg"
+      done < "$SUITE_TMP/fails/$_idx"
+    fi
+    _idx=$((_idx + 1))
+  done
+fi
 
 echo ""
 echo "====================================="
-echo -e "  Resultados: ${GREEN}$TESTS_PASSED passou${NC}, ${RED}$TESTS_FAILED falhou${NC}"
+echo -e "  Resultados: ${GREEN}$TESTS_PASSED passou${NC}, ${RED}$TESTS_FAILED falhou${NC} (${SUITE_ELAPSED_STR})"
 echo "====================================="
 echo ""
 
-if [ $TESTS_FAILED -gt 0 ]; then
+if [ "$TESTS_FAILED" -gt 0 ]; then
   exit 1
 fi
 
